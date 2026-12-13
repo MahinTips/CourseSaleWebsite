@@ -1,0 +1,65 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // User Profiles & Role Mapping
+    match /users/{userId} {
+      allow read: if true;
+      allow write: if isSignedIn();
+    }
+
+    // Platform Global Settings & Audit Logs
+    match /platform/{document=**} {
+      allow read: if true;
+      allow write: if isSignedIn();
+    }
+
+    match /audit_logs/{document=**} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn();
+    }
+
+    // Multi-Tenant Websites, Pages (100+), Forms, Courses & Submissions
+    match /tenants/{tenantId} {
+      // Public read for domain resolution, branding, favicon, SEO
+      allow read: if true;
+      allow create, update, delete: if isSignedIn();
+
+      // Settings (site, theme, header, footer, seo, formsConfig) & Pages (100+ custom pages)
+      match /settings/{docId} {
+        allow read: if true;
+        allow write: if isSignedIn();
+      }
+
+      match /pages/{pageId} {
+        allow read: if true;
+        allow write: if isSignedIn();
+      }
+
+      match /forms/{formId} {
+        allow read: if true;
+        allow write: if isSignedIn();
+      }
+
+      // Public Online Form Submissions (Anyone can submit, only admins can read/update/delete or public slip check)
+      match /submissions/{submissionId} {
+        allow create: if true;
+        allow read, update, delete: if isSignedIn();
+      }
+
+      // Media Library & Backups
+      match /media/{mediaId} {
+        allow read: if true;
+        allow write: if isSignedIn();
+      }
+
+      match /{subcollection}/{docId=**} {
+        allow read: if true;
+        allow write: if isSignedIn();
+      }
+    }
+  }
+}

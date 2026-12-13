@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /
+Disallow: /mahinerp
+Disallow: /weberp
+Disallow: /super-admin
+Disallow: /dashboard

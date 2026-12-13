@@ -5,6 +5,7 @@ import { db, defaultDb, isFirebaseConfigured } from '../../firebase/config';
 import { resolveCustomDomain, applyTenantEnvironment } from '../../utils/domainResolver';
 import { applyTenantSeo } from '../../utils/seoHelper';
 import { getPresetTemplate } from '../../data/presets';
+import { getPlatformSettings, DEFAULT_PLATFORM_SETTINGS } from '../../utils/platformSettings';
 import DynamicOnlineForm from '../../components/DynamicOnlineForm';
 import PageLoader from '../../components/PageLoader';
 import styles from './TenantWebsite.module.css';
@@ -51,6 +52,13 @@ const TenantWebsite = ({
   const [lookupPhone, setLookupPhone] = useState('');
   const [lookupResult, setLookupResult] = useState(null);
   const [lookupBusy, setLookupBusy] = useState(false);
+  const [platformSettings, setPlatformSettings] = useState(DEFAULT_PLATFORM_SETTINGS);
+
+  useEffect(() => {
+    getPlatformSettings().then((p) => {
+      if (p) setPlatformSettings(p);
+    });
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -982,7 +990,28 @@ const TenantWebsite = ({
         })()}
         <div className={styles.footerBottom}>
           <span>{footer.copyright}</span>
-          <span>{footer.bottomRightText || 'Powered by Multi-Tenant WebCMS'}</span>
+          <span>
+            {(() => {
+              const useGlobal =
+                platformSettings?.enforceFooterCredit !== false || !footer.bottomRightText;
+              const creditText = useGlobal
+                ? platformSettings?.footerCreditText || 'Powered by MahinSaaS'
+                : footer.bottomRightText;
+              const creditUrl = useGlobal ? platformSettings?.footerCreditUrl : '';
+              return creditUrl ? (
+                <a
+                  href={creditUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ color: '#38bdf8', textDecoration: 'none', fontWeight: 700 }}
+                >
+                  {creditText}
+                </a>
+              ) : (
+                creditText
+              );
+            })()}
+          </span>
         </div>
       </footer>
 

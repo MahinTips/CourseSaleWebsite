@@ -21,9 +21,16 @@ import { verifyCloudflareDns } from '../../utils/domainResolver';
 import {
   backupTenantToCloudinary,
   testCloudinaryBackupAccess,
-  DEFAULT_BACKUP_FOLDER
+  DEFAULT_BACKUP_FOLDER,
+  isBackupDue,
+  getNextBackupText
 } from '../../utils/cloudinaryBackup';
 import { DEFAULT_CLOUDINARY_CONFIG, invalidateCloudinaryCache } from '../../utils/imageUploadHelper';
+import {
+  DEFAULT_PLATFORM_SETTINGS,
+  invalidatePlatformSettingsCache
+} from '../../utils/platformSettings';
+import { pingCloudflareWorker } from '../../utils/gatewayHelper';
 import { toast } from 'react-hot-toast';
 import {
   MdOutlineBusiness,
@@ -93,13 +100,16 @@ const SuperAdminDashboard = () => {
   // DNS Check Results
   const [dnsStatusMap, setDnsStatusMap] = useState({});
 
-  // Global Platform & Cloudinary Settings
+  // Global Platform, Footer Credits, Worker & Scheduled Backup Settings
   const [platformSettings, setPlatformSettings] = useState({
-    platformName: 'WebCMS Pro SaaS',
+    ...DEFAULT_PLATFORM_SETTINGS,
     cloudinaryCloudName: DEFAULT_CLOUDINARY_CONFIG.cloudName,
     cloudinaryUploadPreset: DEFAULT_CLOUDINARY_CONFIG.uploadPreset,
     cloudinaryBackupFolder: DEFAULT_BACKUP_FOLDER
   });
+  const [savingPlatform, setSavingPlatform] = useState(false);
+  const [workerTestResult, setWorkerTestResult] = useState(null);
+  const [batchBackupRunning, setBatchBackupRunning] = useState(false);
 
   const activeSection = (() => {
     const p = location.pathname;
@@ -171,6 +181,61 @@ const SuperAdminDashboard = () => {
       // ignore
     }
   }
+
+  const saveGlobalSettings = async () => {
+    setSavingPlatform(true);
+    try {
+      const cleanPayload = {
+        ...platformSettings,
+        workerGatewayUrl: (platformSettings.workerGatewayUrl || '').trim().replace(/\/+$/, ''),
+        updatedAt: new Date().toISOString()
+      };
+      if (isFirebaseConfigured()) {
+        await setDoc(doc(defaultDb, 'platform', 'settings'), cleanPayload, { merge: true });
+        invalidateCloudinaryCache();
+        invalidatePlatformSettingsCache();
+      }
+      setPlatformSettings(cleanPayload);
+      toast.success('✅ গ্লোবাল সেটিংস, ফুটার ক্রেডিট ও Worker URL সেভ হয়েছে!');
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setSavingPlatform(false);
+    }
+  };
+
+  const runBatchBackup = async ({ onlyDue = false } = {}) => {
+    if (!isFirebaseConfigured()) {
+      toast.error('লাইভ Firebase সংযোগ ছাড়া ক্লাউড ব্যাকআপ চালানো যাবে না।');
+      return;
+    }
+    const targets = onlyDue
+      ? tenants.filter((t) => isBackupDue(t, platformSettings))
+      : tenants;
+
+    if (targets.length === 0) {
+      toast('বর্তমানে কোনো ক্লায়েন্টের শিডিউল ব্যাকআপ বাকি নেই।');
+      return;
+    }
+
+    setBatchBackupRunning(true);
+    let okCount = 0;
+    for (const t of targets) {
+      try {
+        await backupTenantToCloudinary(t.tenantId, {
+          cloudName: platformSettings.cloudinaryCloudName,
+          uploadPreset: platformSettings.cloudinaryUploadPreset,
+          folder: platformSettings.cloudinaryBackupFolder
+        });
+        okCount++;
+      } catch (err) {
+        console.warn(`Backup failed for ${t.tenantId}:`, err);
+      }
+    }
+    setBatchBackupRunning(false);
+    toast.success(`✅ ${okCount}/${targets.length} টি ক্লায়েন্টের JSON ডাটা Cloudinary-তে ব্যাকআপ সম্পন্ন!`);
+    fetchTenants();
+  };
 
   const selectHybridTenant = (t) => {
     if (!t) return;
@@ -758,136 +823,273 @@ const SuperAdminDashboard = () => {
 
       {/* CLOUDINARY BACKUPS */}
       {activeSection === 'backups' && (
-        <div style={card}>
-          <h3 style={h3}>
-            <MdBackup /> Cloudinary ইমেজ ও ডাটা JSON ব্যাকআপ ম্যানেজার
-          </h3>
-          <div style={{ ...grid2, marginTop: '14px', marginBottom: '16px' }}>
-            <div>
-              <label style={lbl}>Cloudinary Cloud Name</label>
-              <input style={inp} value={platformSettings.cloudinaryCloudName} onChange={(e) => setPlatformSettings({ ...platformSettings, cloudinaryCloudName: e.target.value })} />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+          <div style={card}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '12px' }}>
+              <div>
+                <h3 style={h3}>
+                  <MdBackup /> Cloudinary JSON শিডিউল ও অন-ডিমান্ড ব্যাকআপ ম্যানেজার
+                </h3>
+                <p style={{ fontSize: '13px', color: '#64748b', marginTop: '4px' }}>
+                  শিডিউল: <strong>{platformSettings.autoBackupEnabled ? `চালু (${platformSettings.backupFrequency || 'weekly'})` : 'বন্ধ'}</strong> • যেকোনো সময় ১-ক্লিকে একটি বা সব ক্লায়েন্টের পুরো JSON ডাটা ব্যাকআপ নিন।
+                </p>
+              </div>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <button type="button" disabled={batchBackupRunning} onClick={() => runBatchBackup({ onlyDue: true })} style={btn('#0284c7')}>
+                  {batchBackupRunning ? 'ব্যাকআপ চলছে...' : 'Due হওয়া অটো-ব্যাকআপ চালান'}
+                </button>
+                <button type="button" disabled={batchBackupRunning} onClick={() => runBatchBackup({ onlyDue: false })} style={btn('#059669')}>
+                  <MdBackup size={17} /> {batchBackupRunning ? 'চলছে...' : 'সব ক্লায়েন্ট একসাথে ব্যাকআপ'}
+                </button>
+              </div>
             </div>
-            <div>
-              <label style={lbl}>Upload Preset (Unsigned)</label>
-              <input style={inp} value={platformSettings.cloudinaryUploadPreset} onChange={(e) => setPlatformSettings({ ...platformSettings, cloudinaryUploadPreset: e.target.value })} />
-            </div>
-          </div>
-          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '20px' }}>
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  const res = await testCloudinaryBackupAccess(platformSettings.cloudinaryCloudName, platformSettings.cloudinaryUploadPreset);
-                  toast.success(res.message);
-                } catch (err) {
-                  toast.error(err.message);
-                }
-              }}
-              style={btn('#0f172a')}
-            >
-              Cloudinary টেস্ট করুন
-            </button>
-            <button
-              type="button"
-              onClick={async () => {
-                if (isFirebaseConfigured()) {
-                  await setDoc(doc(defaultDb, 'platform', 'settings'), platformSettings, { merge: true });
-                  invalidateCloudinaryCache();
-                }
-                toast.success('Cloudinary গ্লোবাল কনফিগারেশন সেভ হয়েছে!');
-              }}
-              style={btn('#059669')}
-            >
-              <MdSave size={17} /> সেভ করুন
-            </button>
-          </div>
 
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13.5px' }}>
-              <thead>
-                <tr style={{ background: '#f8fafc', textAlign: 'left' }}>
-                  <th style={th}>টেন্যান্ট</th>
-                  <th style={th}>সর্বশেষ ব্যাকআপ</th>
-                  <th style={th}>অ্যাকশন</th>
-                </tr>
-              </thead>
-              <tbody>
-                {tenants.map((t) => (
-                  <tr key={t.tenantId} style={{ borderTop: '1px solid #e2e8f0' }}>
-                    <td style={td}><strong>{t.tenantId}</strong> ({t.brandNameBn})</td>
-                    <td style={td}>
-                      {t.lastBackupDate ? (
-                        <div>
-                          <span>{new Date(t.lastBackupDate).toLocaleString('bn-BD')}</span>
-                          {t.lastBackupFileUrl && (
-                            <>
-                              {' • '}
-                              <a href={t.lastBackupFileUrl} target="_blank" rel="noreferrer" style={{ color: '#2563eb', fontWeight: 700 }}>
-                                ফাইল দেখুন
-                              </a>
-                            </>
-                          )}
-                        </div>
-                      ) : (
-                        <span style={{ color: '#94a3b8' }}>এখনো ব্যাকআপ নেওয়া হয়নি</span>
-                      )}
-                    </td>
-                    <td style={td}>
-                      <div style={{ display: 'flex', gap: '8px' }}>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            if (!isFirebaseConfigured()) return toast.error('লাইভ Firebase সংযোগ প্রয়োজন');
-                            try {
-                              await backupTenantToCloudinary(t.tenantId, {
-                                cloudName: platformSettings.cloudinaryCloudName,
-                                uploadPreset: platformSettings.cloudinaryUploadPreset,
-                                folder: platformSettings.cloudinaryBackupFolder
-                              });
-                              toast.success(`✅ ${t.tenantId} ব্যাকআপ সম্পন্ন!`);
-                              fetchTenants();
-                            } catch (err) {
-                              toast.error(err.message);
-                            }
-                          }}
-                          style={miniBtn('#2563eb', '#fff')}
-                        >
-                          <MdBackup size={14} /> ক্লাউড ব্যাকআপ
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            if (!isFirebaseConfigured()) return;
-                            const d = await exportTenantData(t.tenantId);
-                            const blob = new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' });
-                            const url = URL.createObjectURL(blob);
-                            const a = document.createElement('a');
-                            a.href = url;
-                            a.download = `${t.tenantId}_backup.json`;
-                            a.click();
-                          }}
-                          style={miniBtn('#f1f5f9', '#0f172a')}
-                        >
-                          <MdDownload size={14} /> JSON
-                        </button>
-                      </div>
-                    </td>
+            <div style={{ ...grid2, marginTop: '14px', marginBottom: '16px' }}>
+              <div>
+                <label style={lbl}>Cloudinary Cloud Name</label>
+                <input style={inp} value={platformSettings.cloudinaryCloudName} onChange={(e) => setPlatformSettings({ ...platformSettings, cloudinaryCloudName: e.target.value })} />
+              </div>
+              <div>
+                <label style={lbl}>Upload Preset (Unsigned)</label>
+                <input style={inp} value={platformSettings.cloudinaryUploadPreset} onChange={(e) => setPlatformSettings({ ...platformSettings, cloudinaryUploadPreset: e.target.value })} />
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '20px' }}>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const res = await testCloudinaryBackupAccess(platformSettings.cloudinaryCloudName, platformSettings.cloudinaryUploadPreset);
+                    toast.success(res.message);
+                  } catch (err) {
+                    toast.error(err.message);
+                  }
+                }}
+                style={btn('#0f172a')}
+              >
+                Cloudinary টেস্ট করুন
+              </button>
+              <button type="button" onClick={saveGlobalSettings} disabled={savingPlatform} style={btn('#2563eb')}>
+                <MdSave size={17} /> সেভ করুন
+              </button>
+            </div>
+
+            <div style={{ overflowX: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13.5px' }}>
+                <thead>
+                  <tr style={{ background: '#f8fafc', textAlign: 'left' }}>
+                    <th style={th}>টেন্যান্ট</th>
+                    <th style={th}>সর্বশেষ ব্যাকআপ</th>
+                    <th style={th}>পরবর্তী শিডিউল</th>
+                    <th style={th}>অ্যাকশন</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {tenants.map((t) => {
+                    const due = isBackupDue(t, platformSettings);
+                    return (
+                      <tr key={t.tenantId} style={{ borderTop: '1px solid #e2e8f0' }}>
+                        <td style={td}><strong>{t.tenantId}</strong> ({t.brandNameBn})</td>
+                        <td style={td}>
+                          {t.lastBackupDate ? (
+                            <div>
+                              <span>{new Date(t.lastBackupDate).toLocaleString('bn-BD')}</span>
+                              {t.lastBackupFileUrl && (
+                                <>
+                                  {' • '}
+                                  <a href={t.lastBackupFileUrl} target="_blank" rel="noreferrer" style={{ color: '#2563eb', fontWeight: 700 }}>
+                                    JSON দেখুন
+                                  </a>
+                                </>
+                              )}
+                            </div>
+                          ) : (
+                            <span style={{ color: '#94a3b8' }}>এখনো ব্যাকআপ নেওয়া হয়নি</span>
+                          )}
+                        </td>
+                        <td style={td}>
+                          <span style={{ padding: '3px 9px', borderRadius: '999px', fontSize: '12px', fontWeight: 700, background: due ? '#fef3c7' : '#ecfdf5', color: due ? '#b45309' : '#047857' }}>
+                            {getNextBackupText(t, platformSettings)}
+                          </span>
+                        </td>
+                        <td style={td}>
+                          <div style={{ display: 'flex', gap: '8px' }}>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!isFirebaseConfigured()) return toast.error('লাইভ Firebase সংযোগ প্রয়োজন');
+                                try {
+                                  await backupTenantToCloudinary(t.tenantId, {
+                                    cloudName: platformSettings.cloudinaryCloudName,
+                                    uploadPreset: platformSettings.cloudinaryUploadPreset,
+                                    folder: platformSettings.cloudinaryBackupFolder
+                                  });
+                                  toast.success(`✅ ${t.tenantId} ব্যাকআপ সম্পন্ন!`);
+                                  fetchTenants();
+                                } catch (err) {
+                                  toast.error(err.message);
+                                }
+                              }}
+                              style={miniBtn('#2563eb', '#fff')}
+                            >
+                              <MdBackup size={14} /> এখনই ব্যাকআপ
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!isFirebaseConfigured()) return;
+                                const d = await exportTenantData(t.tenantId);
+                                const blob = new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' });
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = `${t.tenantId}_backup.json`;
+                                a.click();
+                              }}
+                              style={miniBtn('#f1f5f9', '#0f172a')}
+                            >
+                              <MdDownload size={14} /> JSON
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
 
       {/* GLOBAL SETTINGS */}
       {activeSection === 'settings' && (
-        <div style={card}>
-          <h3 style={h3}>প্ল্যাটফর্ম ও ডিপ্লয়মেন্ট কনফিগারেশন (Firebase Spark + GitHub + Cloudflare)</h3>
-          <div style={{ marginTop: '14px', fontSize: '14px', color: '#334155', lineHeight: 1.8 }}>
-            <p><strong>১. GitHub + Cloudflare Pages:</strong> কোড GitHub-এ পুশ করে Cloudflare Pages-এ কানেক্ট করলে অটো-বিল্ড ও গ্লোবাল CDN পাওয়া যাবে।</p>
-            <p><strong>২. কাস্টম ডোমেইন রাউটিং:</strong> Cloudflare Pages → Custom Domains অথবা Cloudflare Worker (`cloudflare-worker/worker.js`) ব্যবহার করে আনলিমিটেড ক্লায়েন্ট ডোমেইন যুক্ত করুন।</p>
-            <p><strong>৩. সিকিউর এডমিন পাথ:</strong> সুপার এডমিন লগইন: <code>/mahinerp</code> • ক্লায়েন্ট এডমিন লগইন: <code>/weberp</code> • অন্য সব লগইন লিংকে <code>Access Denied</code>।</p>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+          {/* 1. Footer Credit Control */}
+          <div style={card}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '14px' }}>
+              <div>
+                <h3 style={h3}>১. সকল ক্লায়েন্ট ওয়েবসাইটের ফুটার ক্রেডিট কন্ট্রোল</h3>
+                <p style={{ fontSize: '13px', color: '#64748b' }}>ক্লায়েন্টের ওয়েবসাইটের একদম নিচে ডান পাশে কোন ক্রেডিট লেখা ও লিংক দেখাবে তা এখান থেকে ঠিক করুন।</p>
+              </div>
+              <button type="button" onClick={saveGlobalSettings} disabled={savingPlatform} style={btn('#059669')}>
+                <MdSave size={17} /> {savingPlatform ? 'সেভ হচ্ছে...' : 'গ্লোবাল সেটিংস সেভ করুন'}
+              </button>
+            </div>
+
+            <div style={grid2}>
+              <div>
+                <label style={lbl}>ফুটার ক্রেডিট টেক্সট (যেমন: Developed by MahinSaaS)</label>
+                <input
+                  style={inp}
+                  value={platformSettings.footerCreditText || ''}
+                  onChange={(e) => setPlatformSettings({ ...platformSettings, footerCreditText: e.target.value })}
+                  placeholder="Powered by MahinSaaS"
+                />
+              </div>
+              <div>
+                <label style={lbl}>ফুটার ক্রেডিট লিংক URL (ক্লিক করলে যেখানে যাবে, ঐচ্ছিক)</label>
+                <input
+                  style={inp}
+                  value={platformSettings.footerCreditUrl || ''}
+                  onChange={(e) => setPlatformSettings({ ...platformSettings, footerCreditUrl: e.target.value })}
+                  placeholder="https://youragency.com"
+                />
+              </div>
+            </div>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', marginTop: '12px', fontWeight: 700, fontSize: '13.5px', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={platformSettings.enforceFooterCredit !== false}
+                onChange={(e) => setPlatformSettings({ ...platformSettings, enforceFooterCredit: e.target.checked })}
+              />
+              সকল ক্লায়েন্টের ওয়েবসাইটে এই ফুটার ক্রেডিট লক/বাধ্যতামূলক করুন (ক্লায়েন্ট পরিবর্তন করতে পারবে না)
+            </label>
+          </div>
+
+          {/* 2. Scheduled JSON Backup Config */}
+          <div style={card}>
+            <h3 style={h3}>২. ক্লায়েন্ট JSON ডাটা শিডিউল ব্যাকআপ সেটিংস (Cloudinary)</h3>
+            <p style={{ fontSize: '13px', color: '#64748b', margin: '4px 0 14px' }}>
+              নির্ধারিত সময় পরপর স্বয়ংক্রিয়ভাবে ব্যাকআপ Due দেখাবে এবং এক ক্লিকেই সব ক্লায়েন্টের পুরো JSON ডাটা ব্যাকআপ নেওয়া যাবে।
+            </p>
+            <div style={grid2}>
+              <div>
+                <label style={lbl}>ব্যাকআপ ফ্রিকোয়েন্সি (শিডিউল)</label>
+                <select
+                  style={inp}
+                  value={platformSettings.backupFrequency || 'weekly'}
+                  onChange={(e) => setPlatformSettings({ ...platformSettings, backupFrequency: e.target.value })}
+                >
+                  <option value="daily">প্রতিদিন (Daily)</option>
+                  <option value="weekly">প্রতি ৭ দিনে (Weekly)</option>
+                  <option value="biweekly">প্রতি ১৫ দিনে (Bi-Weekly)</option>
+                  <option value="monthly">প্রতি ৩০ দিনে (Monthly)</option>
+                </select>
+              </div>
+              <div>
+                <label style={lbl}>Cloudinary ব্যাকআপ ফোল্ডার নাম</label>
+                <input
+                  style={inp}
+                  value={platformSettings.cloudinaryBackupFolder || DEFAULT_BACKUP_FOLDER}
+                  onChange={(e) => setPlatformSettings({ ...platformSettings, cloudinaryBackupFolder: e.target.value })}
+                />
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap', marginTop: '12px' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', fontWeight: 700, fontSize: '13.5px', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={platformSettings.autoBackupEnabled !== false}
+                  onChange={(e) => setPlatformSettings({ ...platformSettings, autoBackupEnabled: e.target.checked })}
+                />
+                শিডিউল ব্যাকআপ সক্রিয় রাখুন
+              </label>
+              <button type="button" onClick={() => navigate('/super-admin/backups')} style={btn('#2563eb')}>
+                <MdBackup size={16} /> এখনই ব্যাকআপ ম্যানেজারে যান
+              </button>
+            </div>
+          </div>
+
+          {/* 3. Cloudflare Worker Link (Dynamic & Updatable!) */}
+          <div style={card}>
+            <h3 style={h3}>৩. Cloudflare Worker লিংক (যেকোনো সময় এখান থেকেই আপডেট করুন)</h3>
+            <p style={{ fontSize: '13.5px', color: '#64748b', margin: '4px 0 12px' }}>
+              ভবিষ্যতে আপনার Worker-এর লিংক পরিবর্তন হলে কোড বা GitHub পরিবর্তন না করেই এখানে নতুন URL বসিয়ে Save করলে সব ক্লায়েন্ট সাইট নতুন Worker ব্যবহার করবে।
+            </p>
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+              <input
+                style={{ ...inp, flex: 1, minWidth: '260px' }}
+                value={platformSettings.workerGatewayUrl || ''}
+                onChange={(e) => setPlatformSettings({ ...platformSettings, workerGatewayUrl: e.target.value })}
+                placeholder="https://coursesalewebsite.mahintips.workers.dev"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await pingCloudflareWorker(platformSettings.workerGatewayUrl);
+                  setWorkerTestResult(res);
+                }}
+                style={btn('#0f172a')}
+              >
+                Worker টেস্ট করুন
+              </button>
+              <button type="button" onClick={saveGlobalSettings} disabled={savingPlatform} style={btn('#059669')}>
+                <MdSave size={17} /> লিংক সেভ করুন
+              </button>
+            </div>
+
+            {workerTestResult && (
+              <div style={{ marginTop: '10px', padding: '10px 14px', borderRadius: '10px', background: workerTestResult.ok ? '#ecfdf5' : '#fef2f2', color: workerTestResult.ok ? '#065f46' : '#991b1b', fontWeight: 700, fontSize: '13.5px' }}>
+                {workerTestResult.message}
+              </div>
+            )}
+
+            <div style={{ marginTop: '14px', padding: '14px', borderRadius: '12px', background: '#f8fafc', border: '1px solid #cbd5e1', fontSize: '13.5px', color: '#334155', lineHeight: 1.7 }}>
+              <strong>Cloudflare Worker-এ কোন কোড দিবেন?</strong>
+              <br />
+              আপনার GitHub রিপোর <code>cloudflare-worker/worker.js</code> ফাইলের সম্পূর্ণ কোডটি কপি করে Cloudflare Dashboard → Workers → <code>coursesalewebsite</code> → <strong>Edit Code</strong>-এ পেস্ট করে <strong>Deploy</strong> দিন এবং Worker Settings → Variables-এ <code>ORIGIN_URL = https://coursesalewebsite.pages.dev</code> সেট করুন।
+            </div>
           </div>
         </div>
       )}

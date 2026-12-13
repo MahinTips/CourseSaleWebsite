@@ -1,16 +1,35 @@
 /**
  * Cloudflare Worker Gateway Helper
- * Connects Client Website & Admin Settings to Cloudflare Worker for:
- * 1. Worker Health Ping
- * 2. SMS Sending & Balance Check (BulkSMSBD, Greenweb, MimSMS, Generic)
- * 3. Payment Gateway Session Init (bKash, SSLCOMMERZ, ShurjoPay)
+ * Resolves Worker URL dynamically:
+ * 1. Explicit client Worker URL (if provided)
+ * 2. Super Admin Global Settings (platform/settings.workerGatewayUrl in Firestore)
+ * 3. VITE_WORKER_GATEWAY_URL env or default worker URL
  */
 
+import { getPlatformSettings } from './platformSettings';
+
+export const FALLBACK_WORKER_URL = 'https://coursesalewebsite.mahintips.workers.dev';
+
 export const getDefaultWorkerUrl = () =>
-  (import.meta.env.VITE_WORKER_GATEWAY_URL || '').replace(/\/+$/, '');
+  (import.meta.env.VITE_WORKER_GATEWAY_URL || FALLBACK_WORKER_URL).replace(/\/+$/, '');
+
+export async function resolveWorkerUrl(clientWorkerUrl = '') {
+  if (clientWorkerUrl && clientWorkerUrl.trim()) {
+    return clientWorkerUrl.trim().replace(/\/+$/, '');
+  }
+  try {
+    const plat = await getPlatformSettings();
+    if (plat?.workerGatewayUrl?.trim()) {
+      return plat.workerGatewayUrl.trim().replace(/\/+$/, '');
+    }
+  } catch {
+    // ignore
+  }
+  return getDefaultWorkerUrl();
+}
 
 export async function pingCloudflareWorker(workerUrl) {
-  const base = (workerUrl || getDefaultWorkerUrl()).replace(/\/+$/, '');
+  const base = await resolveWorkerUrl(workerUrl);
   if (!base) {
     return { ok: false, message: 'Cloudflare Worker URL দেওয়া হয়নি।' };
   }
@@ -26,14 +45,14 @@ export async function pingCloudflareWorker(workerUrl) {
         message: `✅ Cloudflare Worker সংযুক্ত! (${latency}ms) — Endpoints: ${(data.endpoints || []).length}`
       };
     }
-    return { ok: false, message: 'Worker রেসপন্স পাওয়া গেছে তবে সঠিক হেলথ চেক আসেনি।' };
+    return { ok: false, message: 'Worker রেসপন্স পাওয়া গেছে তবে /api/health সক্রিয় নেই। নতুন worker.js কোড পেস্ট করুন।' };
   } catch (err) {
     return { ok: false, message: `❌ সংযোগ ব্যর্থ: ${err.message}` };
   }
 }
 
 export async function sendGatewaySms({ workerUrl, provider, apiKey, senderId, smsApiUrl, to, message }) {
-  const base = (workerUrl || getDefaultWorkerUrl()).replace(/\/+$/, '');
+  const base = await resolveWorkerUrl(workerUrl);
   if (!base) throw new Error('Cloudflare Worker URL কনফিগার করা নেই।');
   const res = await fetch(`${base}/api/sms/send`, {
     method: 'POST',
@@ -44,7 +63,7 @@ export async function sendGatewaySms({ workerUrl, provider, apiKey, senderId, sm
 }
 
 export async function checkGatewaySmsBalance({ workerUrl, provider, apiKey }) {
-  const base = (workerUrl || getDefaultWorkerUrl()).replace(/\/+$/, '');
+  const base = await resolveWorkerUrl(workerUrl);
   if (!base) throw new Error('Cloudflare Worker URL কনফিগার করা নেই।');
   const res = await fetch(`${base}/api/sms/balance`, {
     method: 'POST',

@@ -3,4 +3,4 @@ main = "worker.js"
 compatibility_date = "2024-11-01"
 
 [vars]
-ORIGIN_URL = "https://your-project.pages.dev"
+ORIGIN_URL = "https://coursesalewebsite.pages.dev"
